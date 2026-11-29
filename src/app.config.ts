@@ -1,6 +1,7 @@
 import {
     defineServer,
     defineRoom,
+    QueueRoom,
     monitor,
     playground,
     createRouter,
@@ -15,7 +16,7 @@ import { TournamentRoom } from "./rooms/TournamentRoom.js";
 import { SinglePlayerControllerRoom } from "./rooms/SinglePlayerControllerRoom.js";
 import { MultiplayerRoom } from "./rooms/MultiplayerRoom.js";
 
-// NEW Scholar Showdown 1v1 room
+// Scholar Showdown 1v1 room
 import { Scholar1v1Room } from "./rooms/Scholar1v1Room.js";
 
 
@@ -58,11 +59,76 @@ const server = defineServer({
 
 
         // ---------------------------------------------
-        // NEW SCHOLAR SHOWDOWN 1V1
+        // SCHOLAR SHOWDOWN 1V1 MATCH ROOM
+        // ---------------------------------------------
+        //
+        // Named Host / Join arenas still use this room
+        // directly.
+        //
+        // Online MMR matchmaking will also create this
+        // room after two compatible players are found.
         // ---------------------------------------------
 
-        scholar_1v1: defineRoom(Scholar1v1Room)
-            .filterBy(["mode", "arenaName"]),
+        scholar_1v1:
+            defineRoom(Scholar1v1Room)
+                .filterBy([
+                    "mode",
+                    "arenaName"
+                ]),
+
+
+        // ---------------------------------------------
+        // SCHOLAR SHOWDOWN ONLINE MMR QUEUE
+        // ---------------------------------------------
+        //
+        // Players enter this room first when they press
+        // Online.
+        //
+        // The queue groups two players whose MMRs are
+        // within 100 points of one another.
+        //
+        // After waiting long enough, Colyseus can give
+        // a player priority so that they are not stuck
+        // searching forever.
+        //
+        // Once matched, both players receive reserved
+        // seats in a new scholar_1v1 room.
+        // ---------------------------------------------
+
+        scholar_1v1_queue:
+            defineRoom(
+                QueueRoom,
+                {
+                    // Actual battle room created after
+                    // matchmaking succeeds.
+                    matchRoomName:
+                        "scholar_1v1",
+
+                    // Scholar Showdown Online is 1v1.
+                    maxPlayers:
+                        2,
+
+                    // Keep waiting for two real players.
+                    // Do NOT create bot/incomplete matches.
+                    allowIncompleteGroups:
+                        false,
+
+                    // Initial MMR compatibility.
+                    compare: (
+                        client,
+                        group
+                    ) => {
+
+                        const difference =
+                            Math.abs(
+                                client.rank -
+                                group.averageRank
+                            );
+
+                        return difference <= 100;
+                    }
+                }
+            ),
     },
 
 
