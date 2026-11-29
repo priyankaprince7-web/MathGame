@@ -157,6 +157,19 @@ export class Scholar1v1Room extends Room
         );
 
 
+        // -----------------------------------------------------
+        // CORRECT ANSWER MESSAGE
+        // -----------------------------------------------------
+
+        this.onMessage(
+            "correctAnswer",
+            (client: Client) =>
+            {
+                this.handleCorrectAnswer(client);
+            }
+        );
+
+
         console.log(
             "Scholar 1v1 room created.",
             {
@@ -351,6 +364,19 @@ export class Scholar1v1Room extends Room
         }
 
 
+        // -----------------------------------------------------
+        // RESET BATTLE HEALTH / PROGRESS
+        // -----------------------------------------------------
+
+        this.state.players.forEach(
+            (player) =>
+            {
+                player.hp = 20;
+                player.questionsCompleted = 0;
+            }
+        );
+
+
         this.battleStarted =
             true;
 
@@ -409,6 +435,52 @@ export class Scholar1v1Room extends Room
                     this.battleQuestions
             }
         );
+    }
+
+
+    // =========================================================
+    // HANDLE CORRECT ANSWER
+    // =========================================================
+
+    private handleCorrectAnswer(client: Client)
+    {
+        if (!this.battleStarted || this.state.status === "finished")
+            return;
+
+        const attacker = this.state.players.get(client.sessionId);
+        if (!attacker || attacker.questionsCompleted >= this.totalQuestions)
+            return;
+
+        let opponent: Scholar1v1PlayerState | undefined;
+        this.state.players.forEach((player, sessionId) =>
+        {
+            if (sessionId !== client.sessionId)
+                opponent = player;
+        });
+
+        if (!opponent)
+            return;
+
+        attacker.questionsCompleted++;
+        opponent.hp = Math.max(0, opponent.hp - 1);
+
+        console.log(
+            `${attacker.name} answered correctly. ` +
+            `${opponent.name} HP = ${opponent.hp}. ` +
+            `Progress = ${attacker.questionsCompleted}/${this.totalQuestions}`
+        );
+
+        if (opponent.hp <= 0 || attacker.questionsCompleted >= this.totalQuestions)
+        {
+            this.state.status = "finished";
+            console.log(`${attacker.name} wins Scholar Showdown.`);
+            this.broadcast("battleFinished", {
+                winnerSessionId: client.sessionId,
+                loserSessionId: opponent.id,
+                winnerName: attacker.name,
+                loserName: opponent.name
+            });
+        }
     }
 
 
