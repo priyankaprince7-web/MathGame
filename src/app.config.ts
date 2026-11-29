@@ -61,10 +61,8 @@ const server = defineServer({
         // NEW SCHOLAR SHOWDOWN 1V1
         // ---------------------------------------------
 
-        scholar_1v1:
-            defineRoom(
-                Scholar1v1Room
-            ),
+        scholar_1v1: defineRoom(Scholar1v1Room)
+            .filterBy(["mode", "arenaName"]),
     },
 
 
