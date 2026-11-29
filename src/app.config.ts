@@ -1,7 +1,6 @@
 import {
     defineServer,
     defineRoom,
-    QueueRoom,
     monitor,
     playground,
     createRouter,
@@ -12,12 +11,25 @@ import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 
-import { TournamentRoom } from "./rooms/TournamentRoom.js";
-import { SinglePlayerControllerRoom } from "./rooms/SinglePlayerControllerRoom.js";
-import { MultiplayerRoom } from "./rooms/MultiplayerRoom.js";
+import {
+    TournamentRoom
+} from "./rooms/TournamentRoom.js";
 
-// Scholar Showdown 1v1 room
-import { Scholar1v1Room } from "./rooms/Scholar1v1Room.js";
+import {
+    SinglePlayerControllerRoom
+} from "./rooms/SinglePlayerControllerRoom.js";
+
+import {
+    MultiplayerRoom
+} from "./rooms/MultiplayerRoom.js";
+
+import {
+    Scholar1v1Room
+} from "./rooms/Scholar1v1Room.js";
+
+import {
+    ScholarMatchmakingRoom
+} from "./rooms/ScholarMatchmakingRoom.js";
 
 
 // =========================================================
@@ -45,7 +57,9 @@ const server = defineServer({
 
         // Existing rooms
         tournament:
-            defineRoom(TournamentRoom),
+            defineRoom(
+                TournamentRoom
+            ),
 
         singleplayer_controller:
             defineRoom(
@@ -59,75 +73,38 @@ const server = defineServer({
 
 
         // ---------------------------------------------
-        // SCHOLAR SHOWDOWN 1V1 MATCH ROOM
+        // SCHOLAR SHOWDOWN 1V1 BATTLE ROOM
         // ---------------------------------------------
         //
-        // Named Host / Join arenas still use this room
-        // directly.
-        //
-        // Online MMR matchmaking will also create this
-        // room after two compatible players are found.
+        // Used by:
+        // - Named Host / Join arenas
+        // - Online matches after matchmaking
         // ---------------------------------------------
 
         scholar_1v1:
-            defineRoom(Scholar1v1Room)
-                .filterBy([
-                    "mode",
-                    "arenaName"
-                ]),
-
-
-        // ---------------------------------------------
-        // SCHOLAR SHOWDOWN ONLINE MMR QUEUE
-        // ---------------------------------------------
-        //
-        // Players enter this room first when they press
-        // Online.
-        //
-        // The queue groups two players whose MMRs are
-        // within 100 points of one another.
-        //
-        // After waiting long enough, Colyseus can give
-        // a player priority so that they are not stuck
-        // searching forever.
-        //
-        // Once matched, both players receive reserved
-        // seats in a new scholar_1v1 room.
-        // ---------------------------------------------
-
-        scholar_1v1_queue:
             defineRoom(
-                QueueRoom,
-                {
-                    // Actual battle room created after
-                    // matchmaking succeeds.
-                    matchRoomName:
-                        "scholar_1v1",
+                Scholar1v1Room
+            )
+            .filterBy([
+                "mode",
+                "arenaName"
+            ]),
 
-                    // Scholar Showdown Online is 1v1.
-                    maxPlayers:
-                        2,
 
-                    // Keep waiting for two real players.
-                    // Do NOT create bot/incomplete matches.
-                    allowIncompleteGroups:
-                        false,
+        // ---------------------------------------------
+        // SCHOLAR SHOWDOWN MMR MATCHMAKING
+        // ---------------------------------------------
+        //
+        // Online players enter this room first.
+        //
+        // ScholarMatchmakingRoom finds compatible
+        // opponents and reserves both players inside
+        // the same scholar_1v1 battle room.
+        // ---------------------------------------------
 
-                    // Initial MMR compatibility.
-                    compare: (
-                        client,
-                        group
-                    ) => {
-
-                        const difference =
-                            Math.abs(
-                                client.rank -
-                                group.averageRank
-                            );
-
-                        return difference <= 100;
-                    }
-                }
+        scholar_matchmaking:
+            defineRoom(
+                ScholarMatchmakingRoom
             ),
     },
 
@@ -161,7 +138,6 @@ const server = defineServer({
 
     express: (app) => {
 
-        // Existing static website / old controller
         app.use(
             express.static(
                 path.join(
@@ -172,7 +148,6 @@ const server = defineServer({
         );
 
 
-        // Test route
         app.get(
             "/hi",
             (req, res) => {
@@ -184,14 +159,12 @@ const server = defineServer({
         );
 
 
-        // Colyseus monitor
         app.use(
             "/monitor",
             monitor()
         );
 
 
-        // Development playground
         if (
             process.env.NODE_ENV !==
             "production"
