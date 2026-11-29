@@ -523,6 +523,54 @@ export class Scholar1v1Room extends Room
         }
 
 
+        const difficulty =
+            this.state.difficulty.toLowerCase();
+
+
+        // BEDMAS is only enabled when:
+        // 1. Difficulty is Medium or Hard
+        // 2. At least two different operations were selected.
+        const bedmasEnabled =
+            (
+                difficulty === "medium" ||
+                difficulty === "hard"
+            ) &&
+            availableOperations.length >= 2;
+
+
+        // Medium:
+        // About 40% of the battle uses BEDMAS.
+        //
+        // Hard:
+        // About 70% of the battle uses BEDMAS,
+        // and Hard BEDMAS questions can contain
+        // three operations / more complex parentheses.
+        const bedmasChance =
+            difficulty === "hard"
+                ? 0.70
+                : difficulty === "medium"
+                    ? 0.40
+                    : 0;
+
+
+        console.log(
+            "Scholar question generation settings.",
+            {
+                difficulty:
+                    difficulty,
+
+                selectedOperationCount:
+                    availableOperations.length,
+
+                bedmasEnabled:
+                    bedmasEnabled,
+
+                bedmasChance:
+                    bedmasChance
+            }
+        );
+
+
         let safetyAttempts =
             0;
 
@@ -531,69 +579,42 @@ export class Scholar1v1Room extends Room
             questions.length <
                 this.totalQuestions &&
             safetyAttempts <
-                5000
+                10000
         )
         {
             safetyAttempts++;
-
-
-            // Pick one of the host-selected
-            // operations randomly.
-            const operation =
-                availableOperations[
-                    this.randomInt(
-                        0,
-                        availableOperations.length - 1
-                    )
-                ];
 
 
             let question:
                 BattleQuestion;
 
 
-            switch (operation)
+            const useBedmas =
+                bedmasEnabled &&
+                Math.random() <
+                    bedmasChance;
+
+
+            if (useBedmas)
             {
-                case this.ADDITION:
-
-                    question =
-                        this.generateAddition();
-
-                    break;
-
-
-                case this.SUBTRACTION:
-
-                    question =
-                        this.generateSubtraction();
-
-                    break;
-
-
-                case this.MULTIPLICATION:
-
-                    question =
-                        this.generateMultiplication();
-
-                    break;
-
-
-                case this.DIVISION:
-
-                    question =
-                        this.generateDivision();
-
-                    break;
-
-
-                default:
-
-                    continue;
+                question =
+                    difficulty === "hard"
+                        ? this.generateHardBedmas(
+                            availableOperations
+                        )
+                        : this.generateMediumBedmas(
+                            availableOperations
+                        );
+            }
+            else
+            {
+                question =
+                    this.generateSingleOperationQuestion(
+                        availableOperations
+                    );
             }
 
 
-            // Do not use the exact same displayed
-            // question twice during one battle.
             if (
                 usedQuestions.has(
                     question.question
@@ -629,6 +650,723 @@ export class Scholar1v1Room extends Room
 
 
         return questions;
+    }
+
+
+    // =========================================================
+    // SINGLE OPERATION QUESTION
+    // =========================================================
+
+    private generateSingleOperationQuestion(
+        availableOperations: number[]
+    ):
+        BattleQuestion
+    {
+        const operation =
+            this.randomOperation(
+                availableOperations
+            );
+
+
+        switch (operation)
+        {
+            case this.ADDITION:
+                return this.generateAddition();
+
+            case this.SUBTRACTION:
+                return this.generateSubtraction();
+
+            case this.MULTIPLICATION:
+                return this.generateMultiplication();
+
+            case this.DIVISION:
+                return this.generateDivision();
+        }
+
+
+        return this.generateAddition();
+    }
+
+
+    // =========================================================
+    // MEDIUM BEDMAS
+    // =========================================================
+
+    private generateMediumBedmas(
+        availableOperations: number[]
+    ):
+        BattleQuestion
+    {
+        // Medium uses two DIFFERENT selected operations.
+        // Some questions have parentheses and some rely
+        // directly on BEDMAS precedence.
+
+        const operations =
+            this.pickDifferentOperations(
+                availableOperations,
+                2
+            );
+
+
+        const op1 =
+            operations[0];
+
+
+        const op2 =
+            operations[1];
+
+
+        const useParentheses =
+            Math.random() < 0.50;
+
+
+        return this.buildTwoOperationBedmas(
+            op1,
+            op2,
+            useParentheses,
+            false
+        );
+    }
+
+
+    // =========================================================
+    // HARD BEDMAS
+    // =========================================================
+
+    private generateHardBedmas(
+        availableOperations: number[]
+    ):
+        BattleQuestion
+    {
+        // Hard sometimes uses two operations and
+        // sometimes three operations.
+        //
+        // With 3+ selected operations, Hard strongly
+        // favours three-operation expressions.
+
+        const canUseThree =
+            availableOperations.length >= 3;
+
+
+        const useThreeOperations =
+            canUseThree
+                ? Math.random() < 0.75
+                : Math.random() < 0.45;
+
+
+        if (!useThreeOperations)
+        {
+            const operations =
+                this.pickDifferentOperations(
+                    availableOperations,
+                    2
+                );
+
+
+            return this.buildTwoOperationBedmas(
+                operations[0],
+                operations[1],
+                Math.random() < 0.65,
+                true
+            );
+        }
+
+
+        // If only two operation types were selected,
+        // one type can repeat in the three-operation
+        // Hard expression.
+        const op1 =
+            this.randomOperation(
+                availableOperations
+            );
+
+
+        let op2 =
+            this.randomOperation(
+                availableOperations
+            );
+
+
+        while (op2 === op1)
+        {
+            op2 =
+                this.randomOperation(
+                    availableOperations
+                );
+        }
+
+
+        const op3 =
+            this.randomOperation(
+                availableOperations
+            );
+
+
+        return this.buildThreeOperationBedmas(
+            op1,
+            op2,
+            op3
+        );
+    }
+
+
+    // =========================================================
+    // TWO-OPERATION BEDMAS BUILDER
+    // =========================================================
+
+    private buildTwoOperationBedmas(
+        op1: number,
+        op2: number,
+        useParentheses: boolean,
+        hard: boolean
+    ):
+        BattleQuestion
+    {
+        // Generate until we get a clean expression:
+        // - integer final answer
+        // - non-negative final answer
+        // - division has no fractional intermediate result
+        // - values remain reasonable for mental math
+
+        for (
+            let attempt = 0;
+            attempt < 500;
+            attempt++
+        )
+        {
+            const maxNumber =
+                hard
+                    ? 18
+                    : 12;
+
+
+            const a =
+                this.randomInt(
+                    1,
+                    maxNumber
+                );
+
+
+            const b =
+                this.randomInt(
+                    1,
+                    maxNumber
+                );
+
+
+            const c =
+                this.randomInt(
+                    1,
+                    maxNumber
+                );
+
+
+            let expression:
+                string;
+
+
+            let answer:
+                number | null;
+
+
+            if (useParentheses)
+            {
+                if (Math.random() < 0.50)
+                {
+                    // (a op1 b) op2 c
+
+                    const first =
+                        this.applyOperation(
+                            a,
+                            b,
+                            op1
+                        );
+
+
+                    if (first === null)
+                        continue;
+
+
+                    answer =
+                        this.applyOperation(
+                            first,
+                            c,
+                            op2
+                        );
+
+
+                    expression =
+                        `(${a} ${this.operationSymbol(op1)} ${b}) ` +
+                        `${this.operationSymbol(op2)} ${c} =`;
+                }
+                else
+                {
+                    // a op1 (b op2 c)
+
+                    const inside =
+                        this.applyOperation(
+                            b,
+                            c,
+                            op2
+                        );
+
+
+                    if (inside === null)
+                        continue;
+
+
+                    answer =
+                        this.applyOperation(
+                            a,
+                            inside,
+                            op1
+                        );
+
+
+                    expression =
+                        `${a} ${this.operationSymbol(op1)} ` +
+                        `(${b} ${this.operationSymbol(op2)} ${c}) =`;
+                }
+            }
+            else
+            {
+                // No parentheses:
+                // evaluate using true BEDMAS precedence.
+
+                answer =
+                    this.evaluateThreeValuesBedmas(
+                        a,
+                        op1,
+                        b,
+                        op2,
+                        c
+                    );
+
+
+                expression =
+                    `${a} ${this.operationSymbol(op1)} ${b} ` +
+                    `${this.operationSymbol(op2)} ${c} =`;
+            }
+
+
+            if (
+                answer === null ||
+                !Number.isInteger(answer) ||
+                answer < 0 ||
+                answer > 250
+            )
+            {
+                continue;
+            }
+
+
+            return {
+                question:
+                    expression,
+
+                answer:
+                    answer
+            };
+        }
+
+
+        // Very unlikely fallback.
+        return this.generateAddition();
+    }
+
+
+    // =========================================================
+    // THREE-OPERATION HARD BEDMAS BUILDER
+    // =========================================================
+
+    private buildThreeOperationBedmas(
+        op1: number,
+        op2: number,
+        op3: number
+    ):
+        BattleQuestion
+    {
+        for (
+            let attempt = 0;
+            attempt < 750;
+            attempt++
+        )
+        {
+            const a =
+                this.randomInt(1, 15);
+
+            const b =
+                this.randomInt(1, 15);
+
+            const c =
+                this.randomInt(1, 12);
+
+            const d =
+                this.randomInt(1, 12);
+
+
+            const style =
+                this.randomInt(
+                    0,
+                    2
+                );
+
+
+            let expression:
+                string;
+
+
+            let answer:
+                number | null;
+
+
+            if (style === 0)
+            {
+                // (a op1 b) op2 c op3 d
+
+                const first =
+                    this.applyOperation(
+                        a,
+                        b,
+                        op1
+                    );
+
+
+                if (first === null)
+                    continue;
+
+
+                answer =
+                    this.evaluateThreeValuesBedmas(
+                        first,
+                        op2,
+                        c,
+                        op3,
+                        d
+                    );
+
+
+                expression =
+                    `(${a} ${this.operationSymbol(op1)} ${b}) ` +
+                    `${this.operationSymbol(op2)} ${c} ` +
+                    `${this.operationSymbol(op3)} ${d} =`;
+            }
+            else if (style === 1)
+            {
+                // a op1 (b op2 c) op3 d
+
+                const inside =
+                    this.applyOperation(
+                        b,
+                        c,
+                        op2
+                    );
+
+
+                if (inside === null)
+                    continue;
+
+
+                answer =
+                    this.evaluateThreeValuesBedmas(
+                        a,
+                        op1,
+                        inside,
+                        op3,
+                        d
+                    );
+
+
+                expression =
+                    `${a} ${this.operationSymbol(op1)} ` +
+                    `(${b} ${this.operationSymbol(op2)} ${c}) ` +
+                    `${this.operationSymbol(op3)} ${d} =`;
+            }
+            else
+            {
+                // a op1 b op2 (c op3 d)
+
+                const inside =
+                    this.applyOperation(
+                        c,
+                        d,
+                        op3
+                    );
+
+
+                if (inside === null)
+                    continue;
+
+
+                answer =
+                    this.evaluateThreeValuesBedmas(
+                        a,
+                        op1,
+                        b,
+                        op2,
+                        inside
+                    );
+
+
+                expression =
+                    `${a} ${this.operationSymbol(op1)} ${b} ` +
+                    `${this.operationSymbol(op2)} ` +
+                    `(${c} ${this.operationSymbol(op3)} ${d}) =`;
+            }
+
+
+            if (
+                answer === null ||
+                !Number.isInteger(answer) ||
+                answer < 0 ||
+                answer > 300
+            )
+            {
+                continue;
+            }
+
+
+            return {
+                question:
+                    expression,
+
+                answer:
+                    answer
+            };
+        }
+
+
+        return this.generateAddition();
+    }
+
+
+    // =========================================================
+    // BEDMAS EVALUATION
+    // =========================================================
+
+    private evaluateThreeValuesBedmas(
+        a: number,
+        op1: number,
+        b: number,
+        op2: number,
+        c: number
+    ):
+        number | null
+    {
+        const firstHigh =
+            this.isHighPrecedence(
+                op1
+            );
+
+
+        const secondHigh =
+            this.isHighPrecedence(
+                op2
+            );
+
+
+        // If op2 is × or ÷ while op1 is + or -,
+        // op2 must happen first.
+        if (
+            !firstHigh &&
+            secondHigh
+        )
+        {
+            const right =
+                this.applyOperation(
+                    b,
+                    c,
+                    op2
+                );
+
+
+            if (right === null)
+                return null;
+
+
+            return this.applyOperation(
+                a,
+                right,
+                op1
+            );
+        }
+
+
+        // Otherwise left-to-right is correct:
+        // ×/÷ have equal precedence,
+        // +/- have equal precedence.
+        const left =
+            this.applyOperation(
+                a,
+                b,
+                op1
+            );
+
+
+        if (left === null)
+            return null;
+
+
+        return this.applyOperation(
+            left,
+            c,
+            op2
+        );
+    }
+
+
+    // =========================================================
+    // APPLY ONE OPERATION
+    // =========================================================
+
+    private applyOperation(
+        a: number,
+        b: number,
+        operation: number
+    ):
+        number | null
+    {
+        switch (operation)
+        {
+            case this.ADDITION:
+
+                return a + b;
+
+
+            case this.SUBTRACTION:
+
+                // Keep intermediate and final
+                // subtraction results non-negative.
+                if (a - b < 0)
+                    return null;
+
+                return a - b;
+
+
+            case this.MULTIPLICATION:
+
+                return a * b;
+
+
+            case this.DIVISION:
+
+                if (b === 0)
+                    return null;
+
+
+                if (a % b !== 0)
+                    return null;
+
+
+                return a / b;
+        }
+
+
+        return null;
+    }
+
+
+    // =========================================================
+    // OPERATION HELPERS
+    // =========================================================
+
+    private operationSymbol(
+        operation: number
+    ):
+        string
+    {
+        switch (operation)
+        {
+            case this.ADDITION:
+                return "+";
+
+            case this.SUBTRACTION:
+                return "-";
+
+            case this.MULTIPLICATION:
+                return "×";
+
+            case this.DIVISION:
+                return "÷";
+        }
+
+
+        return "?";
+    }
+
+
+    private isHighPrecedence(
+        operation: number
+    ):
+        boolean
+    {
+        return (
+            operation ===
+                this.MULTIPLICATION ||
+            operation ===
+                this.DIVISION
+        );
+    }
+
+
+    private randomOperation(
+        availableOperations: number[]
+    ):
+        number
+    {
+        return availableOperations[
+            this.randomInt(
+                0,
+                availableOperations.length - 1
+            )
+        ];
+    }
+
+
+    private pickDifferentOperations(
+        availableOperations: number[],
+        count: number
+    ):
+        number[]
+    {
+        const shuffled =
+            [...availableOperations];
+
+
+        for (
+            let i =
+                shuffled.length - 1;
+            i > 0;
+            i--
+        )
+        {
+            const j =
+                this.randomInt(
+                    0,
+                    i
+                );
+
+
+            const temp =
+                shuffled[i];
+
+
+            shuffled[i] =
+                shuffled[j];
+
+
+            shuffled[j] =
+                temp;
+        }
+
+
+        return shuffled.slice(
+            0,
+            Math.min(
+                count,
+                shuffled.length
+            )
+        );
     }
 
 
