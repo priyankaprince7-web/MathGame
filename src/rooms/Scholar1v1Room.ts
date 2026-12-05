@@ -19,6 +19,7 @@ type JoinOptions =
     arenaName?: string;
 
     difficulty?: string;
+    battleMode?: string;
     operations?: number;
 
     playerName?: string;
@@ -110,6 +111,8 @@ export class Scholar1v1Room extends Room
         this.state.arenaName =
             options.arenaName ?? "";
 
+        this.state.battleMode =
+            options.battleMode ?? "lone";
 
         this.state.difficulty =
             (
@@ -424,6 +427,9 @@ export class Scholar1v1Room extends Room
             {
                 totalQuestions:
                     this.totalQuestions,
+
+                battleMode:
+                    this.state.battleMode,
 
                 difficulty:
                     this.state.difficulty,
