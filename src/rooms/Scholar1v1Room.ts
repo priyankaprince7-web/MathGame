@@ -112,14 +112,15 @@ class OnlineClassWarsRoundEngine
     private readonly maxHP = 20;
     private readonly countdownMs = 3750;
     private readonly chargeMs = 30000;
-    private readonly chooseMs = 15000;
+    private roundQuestions: BattleQuestion[] = [];
     private readonly attackBlockMs = 1000;
     private readonly betweenActionsMs = 750;
 
     constructor(
         parties: Array<{sessionId: string; roles: string[]}>,
         private readonly emit: (type: string, message: object) => void,
-        private readonly onFinished: () => void
+        private readonly onFinished: () => void,
+        private readonly makeRoundQuestions: () => BattleQuestion[]
     )
     {
         this.players = parties.map(p => ({
@@ -215,7 +216,8 @@ class OnlineClassWarsRoundEngine
         this.beginRound();
     }
 
-    private snapshot(ackSessionId = "", ackRequestId = 0, ackAccepted = false)
+    private snapshot(ackSessionId = "", ackRequestId = 0, ackAccepted = false,
+        includeQuestions = false)
     {
         this.emit("classWarsRoundState", {
             phase: this.phase, round: this.round,
@@ -224,6 +226,7 @@ class OnlineClassWarsRoundEngine
                 sessionId: p.sessionId, hp: [...p.hp], power: p.power,
                 acted: [...p.acted], buffs: [...p.buffs], debuffs: [...p.debuffs]
             })),
+            questions: includeQuestions ? this.roundQuestions : [],
             maxHP: this.maxHP, winnerSessionId: this.winnerSessionId, statusText: this.statusText,
             ackSessionId, ackRequestId, ackAccepted
         });
@@ -239,12 +242,18 @@ class OnlineClassWarsRoundEngine
     {
         this.phase = phase;
         this.deadline = Date.now() + duration;
-        this.snapshot();
+        this.snapshot("", 0, false, phase === "charge");
     }
 
     private beginRound()
     {
         this.round++;
+        this.roundQuestions = this.makeRoundQuestions();
+        if (this.roundQuestions.length === 0)
+        {
+            this.fail("Could not generate shared Class Wars questions.");
+            return;
+        }
         this.queue = [];
         this.activeAttack = undefined;
         for (const p of this.players)
@@ -264,7 +273,8 @@ class OnlineClassWarsRoundEngine
         const p = this.player(id);
         if (!p || this.phase !== "charge" || Date.now() >= this.deadline ||
             message?.round !== this.round || message?.sequence !== p.answerSequence + 1 ||
-            p.answerSequence >= 300) return;
+            p.answerSequence >= this.roundQuestions.length ||
+            message?.answer !== this.roundQuestions[p.answerSequence].answer) return;
 
         p.answerSequence++;
         p.power++; // Original default: one power per correct answer.
@@ -280,11 +290,50 @@ class OnlineClassWarsRoundEngine
     private beginChoose()
     {
         for (const p of this.players) p.power += this.leadership(p, "chargebonus");
-        this.setPhase("choose", this.chooseMs);
-        this.schedule(this.chooseMs, () => {
-            this.setPhase("resolve", 0);
-            this.resolveNext();
-        });
+        this.setPhase("choose", 0);
+        this.maybeResolve();
+    }
+
+    private hasAvailableAction(p: CwPlayer): boolean
+    {
+        const enemy = this.opponent(p.sessionId);
+        if (!enemy) return false;
+
+        for (let slot = 0; slot < 3; slot++)
+        {
+            if (p.hp[slot] <= 0 || p.acted[slot]) continue;
+
+            for (const useSuper of [false, true])
+            {
+                const rule = this.ruleFor(p, slot, useSuper);
+                if (p.power < rule.cost) continue;
+
+                if (this.inferno(rule) || rule.effect === "damage" || rule.effect === "debuff")
+                {
+                    if (enemy.hp.some(hp => hp > 0)) return true;
+                }
+                else if (rule.effect === "heal")
+                {
+                    if (p.hp.some(hp => hp > 0 && hp < this.maxHP)) return true;
+                }
+                else if (rule.effect === "buff")
+                {
+                    if (p.hp.some((hp, i) => hp > 0 && i !== slot)) return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // No action-selection timer. Resolve once neither side can submit another legal action.
+    private maybeResolve()
+    {
+        if (this.phase !== "choose" || this.players.some(p => this.hasAvailableAction(p)))
+            return;
+
+        this.setPhase("resolve", 0);
+        this.resolveNext();
     }
 
     private ruleFor(p: CwPlayer, slot: number, useSuper: boolean): CwActionRule
@@ -305,7 +354,7 @@ class OnlineClassWarsRoundEngine
         const requestId = this.number(message?.requestId, 2147483647) ?? 0;
         const reject = () => this.snapshot(id, requestId, false);
         if (!p || !opponent) return;
-        if (this.phase !== "choose" || Date.now() >= this.deadline ||
+        if (this.phase !== "choose" ||
             message?.round !== this.round || !this.isSlot(message?.actorSlot) ||
             typeof message?.useSuper !== "boolean") { reject(); return; }
 
@@ -335,6 +384,7 @@ class OnlineClassWarsRoundEngine
         p.acted[actorSlot] = true;
         this.queue.push({sessionId: id, actorSlot, targetSlot, useSuper: message.useSuper});
         this.snapshot(id, requestId, true);
+        this.maybeResolve();
     }
 
     private resolveNext()
@@ -1141,7 +1191,8 @@ export class Scholar1v1Room extends Room
             this.onlineClassWars = new OnlineClassWarsRoundEngine(
                 parties,
                 (type, message) => this.broadcast(type, message),
-                () => { this.state.status = "finished"; }
+                () => { this.state.status = "finished"; },
+                () => this.generateClassWarsRoundQuestions()
             );
         }
 
@@ -1257,6 +1308,64 @@ export class Scholar1v1Room extends Room
     // =========================================================
     // GENERATE COMPLETE QUESTION LIST
     // =========================================================
+
+    // One server-generated sequence per Class Wars round, shared by both players.
+    // Use the existing Class Wars single-operation difficulty ranges.
+    private generateClassWarsRoundQuestions(): BattleQuestion[]
+    {
+        const operations = this.getAvailableOperations();
+        if (operations.length === 0)
+            operations.push(this.ADDITION, this.SUBTRACTION, this.MULTIPLICATION, this.DIVISION);
+
+        const difficulty = this.state.difficulty.toLowerCase();
+        const addMax = difficulty === "hard" ? 50 : difficulty === "medium" ? 25 : 10;
+        const multMax = difficulty === "hard" ? 12 : difficulty === "medium" ? 10 : 5;
+
+        // Match the offline Class Wars mixed-operation generator: choose an
+        // operation at random, avoiding repeated questions where possible.
+        const questions: BattleQuestion[] = [];
+        const used = new Set<string>();
+        while (questions.length < 300)
+        {
+            let question: BattleQuestion;
+            let attempts = 0;
+            do
+            {
+                const operation = this.randomOperation(operations);
+                if (operation === this.ADDITION || operation === this.SUBTRACTION)
+                {
+                    let a = this.randomInt(0, addMax);
+                    let b = this.randomInt(0, addMax);
+                    if (operation === this.ADDITION)
+                        question = {question: `${a} + ${b} =`, answer: a + b};
+                    else
+                    {
+                        if (b > a) [a, b] = [b, a];
+                        question = {question: `${a} - ${b} =`, answer: a - b};
+                    }
+                }
+                else
+                {
+                    const a = this.randomInt(1, multMax);
+                    const b = this.randomInt(1, multMax);
+                    question = operation === this.MULTIPLICATION
+                        ? {question: `${a} × ${b} =`, answer: a * b}
+                        : {question: `${a * b} ÷ ${a} =`, answer: b};
+                }
+
+                if (++attempts >= 100)
+                {
+                    used.clear();
+                    break;
+                }
+            }
+            while (used.has(question.question));
+
+            used.add(question.question);
+            questions.push(question);
+        }
+        return questions;
+    }
 
     private generateQuestionList():
         BattleQuestion[]
