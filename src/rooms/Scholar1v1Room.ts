@@ -77,6 +77,388 @@ type ClassWarsPartyMessage =
 
 
 // =========================================================
+// ONLINE CLASS WARS: server-owned round state (not Colyseus schema).
+// Each selected member retains their original slot index even after moving platforms.
+// Role definitions are matched between the two Unity clients for this prototype.
+// =========================================================
+type CwEffect = "damage" | "heal" | "buff" | "debuff" | "special";
+type CwActionRule = { name: string; effect: CwEffect; cost: number; amount: number };
+type CwRoleRule = {
+    name: string; basic: CwActionRule; super: CwActionRule;
+    blockCost: number; blockAmount: number; leadership: string; leadershipAmount: number;
+};
+type CwPlayer = {
+    sessionId: string; roles: string[]; hp: number[]; power: number;
+    acted: boolean[]; buffs: number[]; debuffs: number[]; answerSequence: number;
+};
+type CwOrder = { sessionId: string; actorSlot: number; targetSlot: number; useSuper: boolean };
+type CwAttack = { id: number; defender: CwPlayer; targetSlot: number; expires: number; blocked: number; usedBlock: boolean };
+type CwPhase = "loading" | "countdown" | "charge" | "choose" | "resolve" | "finished" | "error";
+
+class OnlineClassWarsRoundEngine
+{
+    private readonly players: CwPlayer[];
+    private readonly submittedRules = new Map<string, Map<string, CwRoleRule>>();
+    private rules = new Map<string, CwRoleRule>();
+    private phase: CwPhase = "loading";
+    private round = 0;
+    private deadline = 0;
+    private timer?: ReturnType<typeof setTimeout>;
+    private queue: CwOrder[] = [];
+    private attackId = 0;
+    private activeAttack?: CwAttack;
+    private winnerSessionId = "";
+    private statusText = "";
+    private readonly maxHP = 20;
+    private readonly countdownMs = 3750;
+    private readonly chargeMs = 30000;
+    private readonly chooseMs = 15000;
+    private readonly attackBlockMs = 1000;
+    private readonly betweenActionsMs = 750;
+
+    constructor(
+        parties: Array<{sessionId: string; roles: string[]}>,
+        private readonly emit: (type: string, message: object) => void,
+        private readonly onFinished: () => void
+    )
+    {
+        this.players = parties.map(p => ({
+            sessionId: p.sessionId,
+            roles: p.roles.map(role => role.trim().toLowerCase()),
+            hp: [this.maxHP, this.maxHP, this.maxHP],
+            power: 0,
+            acted: [false, false, false],
+            buffs: [0, 0, 0],
+            debuffs: [0, 0, 0],
+            answerSequence: 0
+        }));
+        // Never run indefinitely if one scene fails to load.
+        this.schedule(45000, () => this.fail("Both battle screens did not load."));
+    }
+
+    private player(id: string): CwPlayer | undefined
+    {
+        return this.players.find(p => p.sessionId === id);
+    }
+
+    private opponent(id: string): CwPlayer | undefined
+    {
+        return this.players.find(p => p.sessionId !== id);
+    }
+
+    private isSlot(slot: unknown): slot is number
+    {
+        return typeof slot === "number" && Number.isInteger(slot) && slot >= 0 && slot < 3;
+    }
+
+    private number(value: unknown, max = 100): number | undefined
+    {
+        return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max
+            ? value : undefined;
+    }
+
+    private action(raw: any): CwActionRule | undefined
+    {
+        if (!raw || typeof raw.name !== "string" || typeof raw.effect !== "string") return;
+        const effect = raw.effect.toLowerCase() as CwEffect;
+        if (!["damage", "heal", "buff", "debuff", "special"].includes(effect)) return;
+        const cost = this.number(raw.cost);
+        const amount = this.number(raw.amount);
+        if (cost === undefined || amount === undefined) return;
+        return { name: raw.name.slice(0, 80), effect, cost, amount };
+    }
+
+    private readRules(raw: any): Map<string, CwRoleRule> | undefined
+    {
+        if (!Array.isArray(raw) || raw.length < 1 || raw.length > 30) return;
+        const result = new Map<string, CwRoleRule>();
+        for (const entry of raw)
+        {
+            if (!entry || typeof entry.name !== "string" ||
+                typeof entry.leadership !== "string") return;
+            const name = entry.name.trim().toLowerCase();
+            const basic = this.action(entry.basic);
+            const superAction = this.action(entry.super);
+            const blockCost = this.number(entry.blockCost);
+            const blockAmount = this.number(entry.blockAmount);
+            const leadershipAmount = this.number(entry.leadershipAmount);
+            if (!name || result.has(name) || !basic || !superAction ||
+                blockCost === undefined || blockAmount === undefined || leadershipAmount === undefined)
+                return;
+            result.set(name, { name, basic, super: superAction, blockCost, blockAmount,
+                leadership: entry.leadership.toLowerCase(), leadershipAmount });
+        }
+        return result;
+    }
+
+    sceneReady(id: string, message: any)
+    {
+        if (!this.player(id) || this.phase !== "loading") return;
+        const rules = this.readRules(message?.roles);
+        if (!rules) { this.fail("Invalid Class Wars role definitions."); return; }
+
+        for (const p of this.players)
+            for (const role of p.roles)
+                if (!rules.has(role)) { this.fail("A selected role is missing from the battle definitions."); return; }
+
+        this.submittedRules.set(id, rules);
+        if (this.submittedRules.size !== 2) return;
+        const first = this.submittedRules.get(this.players[0].sessionId)!;
+        const second = this.submittedRules.get(this.players[1].sessionId)!;
+        // Do not allow two builds with differing role values to play the same match.
+        for (const p of this.players)
+            for (const role of p.roles)
+                if (JSON.stringify(first.get(role)) !== JSON.stringify(second.get(role)))
+                { this.fail("Class Wars role values differ between players."); return; }
+
+        this.rules = first;
+        this.beginRound();
+    }
+
+    private snapshot(ackSessionId = "", ackRequestId = 0, ackAccepted = false)
+    {
+        this.emit("classWarsRoundState", {
+            phase: this.phase, round: this.round,
+            remainingMs: Math.max(0, this.deadline - Date.now()),
+            players: this.players.map(p => ({
+                sessionId: p.sessionId, hp: [...p.hp], power: p.power,
+                acted: [...p.acted], buffs: [...p.buffs], debuffs: [...p.debuffs]
+            })),
+            maxHP: this.maxHP, winnerSessionId: this.winnerSessionId, statusText: this.statusText,
+            ackSessionId, ackRequestId, ackAccepted
+        });
+    }
+
+    private schedule(ms: number, callback: () => void)
+    {
+        if (this.timer !== undefined) clearTimeout(this.timer);
+        this.timer = setTimeout(() => { this.timer = undefined; callback(); }, ms);
+    }
+
+    private setPhase(phase: CwPhase, duration: number)
+    {
+        this.phase = phase;
+        this.deadline = Date.now() + duration;
+        this.snapshot();
+    }
+
+    private beginRound()
+    {
+        this.round++;
+        this.queue = [];
+        this.activeAttack = undefined;
+        for (const p of this.players)
+        {
+            p.power = 0; p.acted.fill(false);
+            p.buffs.fill(0); p.debuffs.fill(0); p.answerSequence = 0;
+        }
+        this.setPhase("countdown", this.countdownMs);
+        this.schedule(this.countdownMs, () => {
+            this.setPhase("charge", this.chargeMs);
+            this.schedule(this.chargeMs, () => this.beginChoose());
+        });
+    }
+
+    correct(id: string, message: any)
+    {
+        const p = this.player(id);
+        if (!p || this.phase !== "charge" || Date.now() >= this.deadline ||
+            message?.round !== this.round || message?.sequence !== p.answerSequence + 1 ||
+            p.answerSequence >= 300) return;
+
+        p.answerSequence++;
+        p.power++; // Original default: one power per correct answer.
+        this.snapshot();
+    }
+
+    private leadership(p: CwPlayer, kind: string): number
+    {
+        const role = this.rules.get(p.roles[0]);
+        return role?.leadership === kind ? role.leadershipAmount : 0;
+    }
+
+    private beginChoose()
+    {
+        for (const p of this.players) p.power += this.leadership(p, "chargebonus");
+        this.setPhase("choose", this.chooseMs);
+        this.schedule(this.chooseMs, () => {
+            this.setPhase("resolve", 0);
+            this.resolveNext();
+        });
+    }
+
+    private ruleFor(p: CwPlayer, slot: number, useSuper: boolean): CwActionRule
+    {
+        const role = this.rules.get(p.roles[slot])!;
+        return useSuper ? role.super : role.basic;
+    }
+
+    private inferno(rule: CwActionRule): boolean
+    {
+        return rule.name.toLowerCase() === "inferno";
+    }
+
+    choose(id: string, message: any)
+    {
+        const p = this.player(id);
+        const opponent = this.opponent(id);
+        const requestId = this.number(message?.requestId, 2147483647) ?? 0;
+        const reject = () => this.snapshot(id, requestId, false);
+        if (!p || !opponent) return;
+        if (this.phase !== "choose" || Date.now() >= this.deadline ||
+            message?.round !== this.round || !this.isSlot(message?.actorSlot) ||
+            typeof message?.useSuper !== "boolean") { reject(); return; }
+
+        const actorSlot = message.actorSlot as number;
+        const targetSlot = message.targetSlot;
+        const rule = this.ruleFor(p, actorSlot, message.useSuper);
+
+        if (p.hp[actorSlot] <= 0 || p.acted[actorSlot] || p.power < rule.cost)
+        { reject(); return; }
+
+        if (this.inferno(rule))
+        {
+            if (targetSlot !== -1) { reject(); return; }
+        }
+        else
+        {
+            if (!this.isSlot(targetSlot) || rule.effect === "special") { reject(); return; }
+            const target = (rule.effect === "heal" || rule.effect === "buff") ? p : opponent;
+            if (target.hp[targetSlot] <= 0 ||
+                (rule.effect === "buff" && actorSlot === targetSlot) ||
+                (rule.effect === "heal" && target.hp[targetSlot] >= this.maxHP))
+            { reject(); return; }
+        }
+
+        // Reserve charge and the acting slot immediately; execute in received order.
+        p.power -= rule.cost;
+        p.acted[actorSlot] = true;
+        this.queue.push({sessionId: id, actorSlot, targetSlot, useSuper: message.useSuper});
+        this.snapshot(id, requestId, true);
+    }
+
+    private resolveNext()
+    {
+        if (this.phase !== "resolve") return;
+        if (this.checkWinner()) return;
+        const order = this.queue.shift();
+        if (!order)
+        {
+            this.schedule(this.betweenActionsMs, () => this.beginRound());
+            return;
+        }
+        const p = this.player(order.sessionId)!;
+        const enemy = this.opponent(order.sessionId)!;
+        const slot = order.actorSlot;
+        if (p.hp[slot] <= 0) { this.resolveNext(); return; }
+        const rule = this.ruleFor(p, slot, order.useSuper);
+        const aoe = this.inferno(rule);
+        const target = !aoe && (rule.effect === "heal" || rule.effect === "buff") ? p : enemy;
+        if (!aoe && target.hp[order.targetSlot] <= 0) { this.resolveNext(); return; }
+
+        let amount = rule.amount + p.buffs[slot];
+        if (order.useSuper) amount += this.leadership(p, "abilitybonus");
+        if (!aoe && rule.effect === "damage" && !order.useSuper)
+            amount += this.leadership(p, "attackbonus");
+        if (rule.effect === "heal") amount += this.leadership(p, "healingbonus");
+        if (aoe || rule.effect === "damage") amount -= p.debuffs[slot];
+        amount = Math.max(0, amount);
+
+        const attackId = ++this.attackId;
+        const canBlock = !aoe && rule.effect === "damage" && amount > 0;
+        const blockMs = canBlock ? this.attackBlockMs : 0;
+        if (canBlock)
+            this.activeAttack = {id: attackId, defender: target,
+                targetSlot: order.targetSlot, expires: Date.now() + blockMs,
+                blocked: 0, usedBlock: false};
+
+        this.emit("classWarsRoundAction", {
+            round: this.round, attackId, actorSessionId: p.sessionId, actorSlot: slot,
+            targetSessionId: target.sessionId, targetSlot: order.targetSlot,
+            effect: aoe ? "damage" : rule.effect, actionName: rule.name,
+            amount, blockMs, allTargets: aoe
+        });
+
+        const apply = () => {
+            if (this.phase !== "resolve") return;
+            if (aoe)
+            {
+                for (let i = 0; i < 3; i++)
+                    if (enemy.hp[i] > 0) enemy.hp[i] = Math.max(0, enemy.hp[i] - amount);
+            }
+            else
+            {
+                const i = order.targetSlot;
+                if (rule.effect === "damage") target.hp[i] = Math.max(0,
+                    target.hp[i] - Math.max(0, amount - (this.activeAttack?.blocked ?? 0)));
+                else if (rule.effect === "heal") target.hp[i] = Math.min(this.maxHP, target.hp[i] + amount);
+                else if (rule.effect === "buff") target.buffs[i] = amount;
+                else if (rule.effect === "debuff") target.debuffs[i] += amount;
+            }
+            this.activeAttack = undefined;
+            this.snapshot();
+            if (!this.checkWinner()) this.schedule(this.betweenActionsMs, () => this.resolveNext());
+        };
+        if (canBlock) this.schedule(blockMs, apply);
+        else apply();
+    }
+
+    block(id: string, message: any)
+    {
+        const a = this.activeAttack;
+        if (this.phase !== "resolve" || !a || a.defender.sessionId !== id ||
+            message?.round !== this.round || message?.attackId !== a.id ||
+            Date.now() >= a.expires || a.usedBlock) return;
+
+        const rule = this.rules.get(a.defender.roles[a.targetSlot])!;
+        if (rule.blockCost <= 0 || a.defender.power < rule.blockCost) return;
+        a.defender.power -= rule.blockCost;
+        a.blocked = rule.blockAmount + this.leadership(a.defender, "blockbonus");
+        a.usedBlock = true;
+        this.snapshot();
+    }
+
+    private checkWinner(): boolean
+    {
+        const loser = this.players.find(p => p.hp.every(hp => hp === 0));
+        if (!loser) return false;
+        this.finish(this.opponent(loser.sessionId)?.sessionId ?? "", "");
+        return true;
+    }
+
+    private finish(winner: string, message: string)
+    {
+        this.dispose();
+        this.winnerSessionId = winner;
+        this.statusText = message;
+        this.setPhase("finished", 0);
+        this.onFinished();
+    }
+
+    private fail(message: string)
+    {
+        this.dispose();
+        this.statusText = message;
+        this.setPhase("error", 0);
+        this.onFinished();
+    }
+
+    playerLeft(id: string)
+    {
+        if (this.phase === "finished" || this.phase === "error" || !this.player(id)) return;
+        this.finish(this.opponent(id)?.sessionId ?? "", "Opponent disconnected.");
+    }
+
+    dispose()
+    {
+        if (this.timer !== undefined) clearTimeout(this.timer);
+        this.timer = undefined;
+        this.activeAttack = undefined;
+    }
+}
+
+
+// =========================================================
 // SCHOLAR 1V1 ROOM
 // =========================================================
 
@@ -109,6 +491,9 @@ export class Scholar1v1Room extends Room
     // the Unity clients receive the parties through classWarsParty messages.
     private classWarsPartySessions =
         new Set<string>();
+
+    private classWarsPartyRoles = new Map<string, string[]>();
+    private onlineClassWars?: OnlineClassWarsRoundEngine;
 
 
     // =========================================================
@@ -320,6 +705,7 @@ export class Scholar1v1Room extends Room
 
                 // Changing the arena invalidates any previous ready/team state.
                 this.classWarsPartySessions.clear();
+                this.classWarsPartyRoles.clear();
 
                 this.state.players.forEach(
                     (player) =>
@@ -382,7 +768,7 @@ export class Scholar1v1Room extends Room
                     );
 
 
-                if (!player)
+                if (!player || this.battleStarted)
                     return;
 
 
@@ -469,6 +855,10 @@ export class Scholar1v1Room extends Room
                 this.classWarsPartySessions.add(
                     client.sessionId
                 );
+                this.classWarsPartyRoles.set(
+                    client.sessionId,
+                    members.map(member => member.roleName)
+                );
 
 
                 // Echo to BOTH clients. The Unity network manager uses
@@ -492,6 +882,22 @@ export class Scholar1v1Room extends Room
             }
         );
 
+
+        // -----------------------------------------------------
+        // ONLINE CLASS WARS ROUND MESSAGES
+        // -----------------------------------------------------
+        this.onMessage("classWarsSceneReady", (client: Client, message: any) => {
+            this.onlineClassWars?.sceneReady(client.sessionId, message);
+        });
+        this.onMessage("classWarsCorrect", (client: Client, message: any) => {
+            this.onlineClassWars?.correct(client.sessionId, message);
+        });
+        this.onMessage("classWarsAction", (client: Client, message: any) => {
+            this.onlineClassWars?.choose(client.sessionId, message);
+        });
+        this.onMessage("classWarsBlock", (client: Client, message: any) => {
+            this.onlineClassWars?.block(client.sessionId, message);
+        });
 
         // -----------------------------------------------------
         // CORRECT ANSWER MESSAGE
@@ -716,6 +1122,29 @@ export class Scholar1v1Room extends Room
         this.battleStarted =
             true;
 
+        if (this.state.battleMode === "classwars")
+        {
+            const parties: Array<{sessionId: string; roles: string[]}> = [];
+            this.state.players.forEach((_player, sessionId) => {
+                const roles = this.classWarsPartyRoles.get(sessionId);
+                if (roles?.length === 3) parties.push({sessionId, roles});
+            });
+
+            if (parties.length !== 2)
+            {
+                this.battleStarted = false;
+                this.state.status = "ready";
+                console.error("Cannot start Class Wars without both submitted parties.");
+                return;
+            }
+
+            this.onlineClassWars = new OnlineClassWarsRoundEngine(
+                parties,
+                (type, message) => this.broadcast(type, message),
+                () => { this.state.status = "finished"; }
+            );
+        }
+
 
         // -----------------------------------------------------
         // LOG QUESTION LIST ON SERVER
@@ -783,7 +1212,9 @@ export class Scholar1v1Room extends Room
 
     private handleCorrectAnswer(client: Client)
     {
-        if (!this.battleStarted || this.state.status === "finished")
+        // Class Wars does not use Lone Warrior's one-correct-answer HP damage.
+        if (!this.battleStarted || this.state.status === "finished" ||
+            this.state.battleMode === "classwars")
             return;
 
         const attacker = this.state.players.get(client.sessionId);
@@ -2048,6 +2479,9 @@ export class Scholar1v1Room extends Room
         }
 
 
+        this.onlineClassWars?.playerLeft(client.sessionId);
+        this.classWarsPartyRoles.delete(client.sessionId);
+
         this.classWarsPartySessions.delete(
             client.sessionId
         );
@@ -2069,7 +2503,8 @@ export class Scholar1v1Room extends Room
 
 
         if (
-            this.state.players.size < 2
+            this.state.players.size < 2 &&
+            this.state.status !== "finished"
         )
         {
             this.state.status =
@@ -2089,6 +2524,9 @@ export class Scholar1v1Room extends Room
 
 
         this.classWarsPartySessions.clear();
+        this.classWarsPartyRoles.clear();
+        this.onlineClassWars?.dispose();
+        this.onlineClassWars = undefined;
 
 
         console.log(
