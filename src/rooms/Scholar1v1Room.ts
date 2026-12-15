@@ -44,6 +44,39 @@ type BattleQuestion =
 
 
 // =========================================================
+// LIVE ARENA SETTINGS UPDATE
+// =========================================================
+
+type ArenaSettingsMessage =
+{
+    arenaName?: string;
+    battleMode?: string;
+    difficulty?: string;
+    operations?: number;
+};
+
+
+// =========================================================
+// CLASS WARS PARTY
+// =========================================================
+
+type ClassWarsPartyMemberMessage =
+{
+    roleName?: string;
+    number?: number;
+    employmentCost?: number;
+    isPlayer?: boolean;
+    isLeader?: boolean;
+};
+
+type ClassWarsPartyMessage =
+{
+    sessionId?: string;
+    members?: ClassWarsPartyMemberMessage[];
+};
+
+
+// =========================================================
 // SCHOLAR 1V1 ROOM
 // =========================================================
 
@@ -69,6 +102,13 @@ export class Scholar1v1Room extends Room
 
     private battleStarted =
         false;
+
+
+    // Players who have submitted a valid Class Wars party.
+    // This is intentionally room-runtime data rather than schema data:
+    // the Unity clients receive the parties through classWarsParty messages.
+    private classWarsPartySessions =
+        new Set<string>();
 
 
     // =========================================================
@@ -146,6 +186,26 @@ export class Scholar1v1Room extends Room
                     return;
 
 
+                if (
+                    ready &&
+                    this.state.battleMode === "classwars" &&
+                    !this.classWarsPartySessions.has(
+                        client.sessionId
+                    )
+                )
+                {
+                    console.warn(
+                        `${player.name} tried to ready for Class Wars ` +
+                        "before submitting a three-member party."
+                    );
+
+                    player.ready =
+                        false;
+
+                    return;
+                }
+
+
                 player.ready =
                     ready;
 
@@ -156,6 +216,279 @@ export class Scholar1v1Room extends Room
 
 
                 this.checkReadyState();
+            }
+        );
+
+
+        // -----------------------------------------------------
+        // UPDATE ARENA SETTINGS
+        // -----------------------------------------------------
+        //
+        // Only the host may change an already-created arena.
+        // This updates the existing room instead of making the host
+        // leave/recreate it, so a joined opponent stays connected.
+
+        this.onMessage(
+            "updateArenaSettings",
+            (
+                client: Client,
+                message: ArenaSettingsMessage
+            ) =>
+            {
+                if (
+                    client.sessionId !==
+                    this.state.hostSessionId
+                )
+                {
+                    console.warn(
+                        "Non-host tried to update arena settings:",
+                        client.sessionId
+                    );
+
+                    return;
+                }
+
+
+                if (this.battleStarted)
+                {
+                    console.warn(
+                        "Arena settings cannot be changed after battle start."
+                    );
+
+                    return;
+                }
+
+
+                const nextArenaName =
+                    (
+                        message?.arenaName ??
+                        this.state.arenaName
+                    ).trim();
+
+
+                const requestedMode =
+                    (
+                        message?.battleMode ??
+                        this.state.battleMode
+                    ).toLowerCase();
+
+
+                const nextBattleMode =
+                    requestedMode === "classwars"
+                        ? "classwars"
+                        : "lone";
+
+
+                const requestedDifficulty =
+                    (
+                        message?.difficulty ??
+                        this.state.difficulty
+                    ).toLowerCase();
+
+
+                const nextDifficulty =
+                    requestedDifficulty === "hard"
+                        ? "hard"
+                        : requestedDifficulty === "medium"
+                            ? "medium"
+                            : "easy";
+
+
+                const requestedOperations =
+                    message?.operations ??
+                    this.state.operations;
+
+
+                const nextOperations =
+                    requestedOperations > 0
+                        ? requestedOperations
+                        : 15;
+
+
+                this.state.arenaName =
+                    nextArenaName;
+
+                this.state.battleMode =
+                    nextBattleMode;
+
+                this.state.difficulty =
+                    nextDifficulty;
+
+                this.state.operations =
+                    nextOperations;
+
+
+                // Changing the arena invalidates any previous ready/team state.
+                this.classWarsPartySessions.clear();
+
+                this.state.players.forEach(
+                    (player) =>
+                    {
+                        player.ready = false;
+                    }
+                );
+
+
+                this.state.status =
+                    this.state.players.size >= 2
+                        ? "ready"
+                        : "waiting";
+
+
+                const settings =
+                {
+                    arenaName:
+                        this.state.arenaName,
+
+                    battleMode:
+                        this.state.battleMode,
+
+                    difficulty:
+                        this.state.difficulty,
+
+                    operations:
+                        this.state.operations
+                };
+
+
+                this.broadcast(
+                    "arenaSettings",
+                    settings
+                );
+
+
+                console.log(
+                    "Arena settings updated without leaving room.",
+                    settings
+                );
+            }
+        );
+
+
+        // -----------------------------------------------------
+        // CLASS WARS PARTY
+        // -----------------------------------------------------
+
+        this.onMessage(
+            "setClassWarsParty",
+            (
+                client: Client,
+                message: ClassWarsPartyMessage
+            ) =>
+            {
+                const player =
+                    this.state.players.get(
+                        client.sessionId
+                    );
+
+
+                if (!player)
+                    return;
+
+
+                if (
+                    this.state.battleMode !==
+                    "classwars"
+                )
+                {
+                    console.warn(
+                        "Class Wars party ignored because arena is not Class Wars."
+                    );
+
+                    return;
+                }
+
+
+                const incomingMembers =
+                    Array.isArray(message?.members)
+                        ? message.members
+                        : [];
+
+
+                // Class Wars requires exactly:
+                // Leader + Support 1 + Support 2.
+                if (incomingMembers.length !== 3)
+                {
+                    console.warn(
+                        `${player.name} sent an invalid Class Wars party size: ` +
+                        incomingMembers.length
+                    );
+
+                    return;
+                }
+
+
+                const members =
+                    incomingMembers.map(
+                        (
+                            member,
+                            index
+                        ) =>
+                        {
+                            return {
+                                roleName:
+                                    (
+                                        member?.roleName ??
+                                        "Warrior"
+                                    ).trim(),
+
+                                number:
+                                    Math.max(
+                                        0,
+                                        Math.min(
+                                            9,
+                                            Math.floor(
+                                                member?.number ??
+                                                0
+                                            )
+                                        )
+                                    ),
+
+                                employmentCost:
+                                    Math.max(
+                                        0,
+                                        Math.floor(
+                                            member?.employmentCost ??
+                                            0
+                                        )
+                                    ),
+
+                                isPlayer:
+                                    member?.isPlayer ??
+                                    false,
+
+                                // Slot 1 is always the leader.
+                                // Do not trust a client-supplied leader flag.
+                                isLeader:
+                                    index === 0
+                            };
+                        }
+                    );
+
+
+                this.classWarsPartySessions.add(
+                    client.sessionId
+                );
+
+
+                // Echo to BOTH clients. The Unity network manager uses
+                // sessionId to decide whether this is the local or opponent party.
+                this.broadcast(
+                    "classWarsParty",
+                    {
+                        sessionId:
+                            client.sessionId,
+
+                        members:
+                            members
+                    }
+                );
+
+
+                console.log(
+                    `${player.name} submitted Class Wars party.`,
+                    members
+                );
             }
         );
 
@@ -1715,6 +2048,11 @@ export class Scholar1v1Room extends Room
         }
 
 
+        this.classWarsPartySessions.delete(
+            client.sessionId
+        );
+
+
         this.state.players.delete(
             client.sessionId
         );
@@ -1748,6 +2086,9 @@ export class Scholar1v1Room extends Room
     {
         this.battleQuestions =
             [];
+
+
+        this.classWarsPartySessions.clear();
 
 
         console.log(
