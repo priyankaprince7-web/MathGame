@@ -371,6 +371,27 @@ class OnlineClassWarsRoundEngine
         this.advanceTeamTurn();
     }
 
+    // A targeted buff benefits only a teammate's Super/Special. Both
+    // availability and action validation must use the same rule as Unity.
+    private canBuffTarget(p: CwPlayer, actorSlot: number,
+        targetSlot: number, buffCost: number): boolean
+    {
+        if (actorSlot === targetSlot || p.hp[targetSlot] <= 0 ||
+            p.acted[targetSlot]) return false;
+
+        const special = this.ruleFor(p, targetSlot, true);
+        if (p.power - buffCost < special.cost) return false;
+
+        if (this.inferno(special) || special.effect === "damage" ||
+            special.effect === "debuff")
+            return this.opponent(p.sessionId)?.hp.some(hp => hp > 0) ?? false;
+
+        if (special.effect === "heal")
+            return p.hp.some(hp => hp > 0 && hp < this.maxHP);
+
+        return false;
+    }
+
     private hasAvailableAction(p: CwPlayer): boolean
     {
         const enemy = this.opponent(p.sessionId);
@@ -395,7 +416,7 @@ class OnlineClassWarsRoundEngine
                 }
                 else if (rule.effect === "buff")
                 {
-                    if (p.hp.some((hp, i) => hp > 0 && i !== slot && !p.acted[i])) return true;
+                    if (p.hp.some((_hp, i) => this.canBuffTarget(p, slot, i, rule.cost))) return true;
                 }
             }
         }
@@ -464,7 +485,7 @@ class OnlineClassWarsRoundEngine
             if (!this.isSlot(targetSlot) || rule.effect === "special") { reject(); return; }
             const target = (rule.effect === "heal" || rule.effect === "buff") ? p : opponent;
             if (target.hp[targetSlot] <= 0 ||
-                (rule.effect === "buff" && (actorSlot === targetSlot || p.acted[targetSlot])) ||
+                (rule.effect === "buff" && !this.canBuffTarget(p, actorSlot, targetSlot, rule.cost)) ||
                 (rule.effect === "heal" && target.hp[targetSlot] >= this.maxHP))
             { reject(); return; }
         }
