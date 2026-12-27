@@ -104,6 +104,10 @@ class OnlineClassWarsRoundEngine
     private round = 0;
     private deadline = 0;
     private timer?: ReturnType<typeof setTimeout>;
+    private timerDue = 0;
+    private timerCallback?: () => void;
+    private pausedAt: number | undefined;
+    private timerRemaining = 0;
     private turnOrder: string[] = [];
     private turnIndex = 0;
     private activeTurnSessionId = "";
@@ -126,7 +130,8 @@ class OnlineClassWarsRoundEngine
         parties: Array<{sessionId: string; roles: string[]}>,
         private readonly emit: (type: string, message: object) => void,
         private readonly onFinished: () => void,
-        private readonly makeRoundQuestions: () => BattleQuestion[]
+        private readonly makeRoundQuestions: () => BattleQuestion[],
+        private readonly battleId: number
     )
     {
         this.players = parties.map(p => ({
@@ -140,6 +145,7 @@ class OnlineClassWarsRoundEngine
             answerSequence: 0
         }));
         // Never run indefinitely if one scene fails to load.
+        this.deadline = Date.now() + 45000;
         this.schedule(45000, () => this.fail("Both battle screens did not load."));
     }
 
@@ -200,7 +206,7 @@ class OnlineClassWarsRoundEngine
 
     sceneReady(id: string, message: any)
     {
-        if (!this.player(id) || this.phase !== "loading") return;
+        if (!this.player(id) || message?.battleId !== this.battleId || this.phase !== "loading") return;
         const rules = this.readRules(message?.roles);
         if (!rules) { this.fail("Invalid Class Wars role definitions."); return; }
 
@@ -228,8 +234,12 @@ class OnlineClassWarsRoundEngine
         includeQuestions = false)
     {
         this.emit("classWarsRoundState", {
-            phase: this.phase, round: this.round,
-            remainingMs: Math.max(0, this.deadline - Date.now()),
+            battleId: this.battleId, phase: this.phase, round: this.round,
+            remainingMs: Math.max(0, this.deadline - this.now()),
+            blockUsed: this.activeAttack?.usedBlock ?? false,
+            blockRemainingMs: this.activeAttack
+                ? Math.max(0, this.activeAttack.expires - this.now() - this.blockNetworkGraceMs)
+                : 0,
             players: this.players.map(p => ({
                 sessionId: p.sessionId, hp: [...p.hp], power: p.power,
                 acted: [...p.acted], buffs: [...p.buffs], debuffs: [...p.debuffs]
@@ -242,17 +252,53 @@ class OnlineClassWarsRoundEngine
         });
     }
 
+    private now(): number { return this.pausedAt ?? Date.now(); }
+
     private schedule(ms: number, callback: () => void)
     {
         if (this.timer !== undefined) clearTimeout(this.timer);
-        this.timer = setTimeout(() => { this.timer = undefined; callback(); }, ms);
+        this.timer = undefined;
+        this.timerCallback = callback;
+        this.timerRemaining = Math.max(0, ms);
+        if (this.pausedAt !== undefined) return;
+        this.timerDue = Date.now() + this.timerRemaining;
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            this.timerCallback = undefined;
+            callback();
+        }, this.timerRemaining);
     }
+
+    // Preserve both the phase deadline and the exact pending action callback.
+    setPaused(paused: boolean)
+    {
+        if (paused && this.pausedAt === undefined)
+        {
+            this.pausedAt = Date.now();
+            if (this.timer !== undefined)
+            {
+                this.timerRemaining = Math.max(0, this.timerDue - this.pausedAt);
+                clearTimeout(this.timer);
+                this.timer = undefined;
+            }
+        }
+        else if (!paused && this.pausedAt !== undefined)
+        {
+            const elapsed = Date.now() - this.pausedAt;
+            this.pausedAt = undefined;
+            this.deadline += elapsed;
+            if (this.activeAttack) this.activeAttack.expires += elapsed;
+            if (this.timerCallback) this.schedule(this.timerRemaining, this.timerCallback);
+        }
+    }
+
+    publishPauseSnapshot() { this.snapshot(); }
 
     private setPhase(phase: CwPhase, duration: number,
         ackSessionId = "", ackRequestId = 0, ackAccepted = false)
     {
         this.phase = phase;
-        this.deadline = Date.now() + duration;
+        this.deadline = this.now() + duration;
         this.snapshot(ackSessionId, ackRequestId, ackAccepted, phase === "charge");
     }
 
@@ -284,14 +330,24 @@ class OnlineClassWarsRoundEngine
     correct(id: string, message: any)
     {
         const p = this.player(id);
-        if (!p || this.phase !== "charge" || Date.now() >= this.deadline ||
-            message?.round !== this.round || message?.sequence !== p.answerSequence + 1 ||
-            p.answerSequence >= this.roundQuestions.length ||
-            message?.answer !== this.roundQuestions[p.answerSequence].answer) return;
-
-        p.answerSequence++;
-        p.power++; // Original default: one power per correct answer.
-        this.snapshot();
+        if (!p || message?.battleId !== this.battleId) return;
+        const accepted = this.pausedAt === undefined && this.phase === "charge" &&
+            Date.now() < this.deadline && message?.round === this.round &&
+            message?.sequence === p.answerSequence + 1 &&
+            p.answerSequence < this.roundQuestions.length &&
+            message?.answer === this.roundQuestions[p.answerSequence].answer;
+        if (accepted)
+        {
+            p.answerSequence++;
+            p.power++;
+            this.snapshot();
+        }
+        // Even a correct answer caught by a pause is acknowledged as rejected;
+        // the client must not advance to a different question.
+        this.emit("battleAnswerResult", {
+            battleId: this.battleId, sessionId: id, round: this.round,
+            sequence: message?.sequence ?? 0, accepted, completed: p.answerSequence
+        });
     }
 
     private leadership(p: CwPlayer, kind: string): number
@@ -387,8 +443,8 @@ class OnlineClassWarsRoundEngine
         const opponent = this.opponent(id);
         const requestId = this.number(message?.requestId, 2147483647) ?? 0;
         const reject = () => this.snapshot(id, requestId, false);
-        if (!p || !opponent) return;
-        if (this.phase !== "choose" || this.activeTurnSessionId !== id ||
+        if (!p || !opponent || message?.battleId !== this.battleId) return;
+        if (this.pausedAt !== undefined || this.phase !== "choose" || this.activeTurnSessionId !== id ||
             message?.round !== this.round || !this.isSlot(message?.actorSlot) ||
             typeof message?.useSuper !== "boolean") { reject(); return; }
 
@@ -435,8 +491,10 @@ class OnlineClassWarsRoundEngine
         const target = !aoe && (rule.effect === "heal" || rule.effect === "buff") ? p : enemy;
         if (!aoe && target.hp[order.targetSlot] <= 0) { this.advanceTeamTurn(); return; }
 
-        let amount = rule.amount + p.buffs[slot];
-        if (order.useSuper) amount += this.leadership(p, "abilitybonus");
+        let amount = rule.amount;
+        // Both the Jester leadership bonus and targeted buff apply to Super/Special only.
+        if (order.useSuper)
+            amount += this.leadership(p, "abilitybonus") + p.buffs[slot];
         if (!aoe && rule.effect === "damage" && !order.useSuper)
             amount += this.leadership(p, "attackbonus");
         if (rule.effect === "heal") amount += this.leadership(p, "healingbonus");
@@ -457,7 +515,7 @@ class OnlineClassWarsRoundEngine
                 blocked: 0, usedBlock: false};
 
         this.emit("classWarsRoundAction", {
-            round: this.round, attackId, actorSessionId: p.sessionId, actorSlot: slot,
+            battleId: this.battleId, round: this.round, attackId, actorSessionId: p.sessionId, actorSlot: slot,
             targetSessionId: target.sessionId, targetSlot: order.targetSlot,
             effect: aoe ? "damage" : rule.effect, actionName: rule.name,
             amount, blockMs, allTargets: aoe
@@ -495,7 +553,8 @@ class OnlineClassWarsRoundEngine
     block(id: string, message: any)
     {
         const a = this.activeAttack;
-        if (this.phase !== "resolve" || !a || a.defender.sessionId !== id ||
+        if (this.pausedAt !== undefined || message?.battleId !== this.battleId ||
+            this.phase !== "resolve" || !a || a.defender.sessionId !== id ||
             message?.round !== this.round || message?.attackId !== a.id ||
             Date.now() >= a.expires || a.usedBlock) return;
 
@@ -544,6 +603,8 @@ class OnlineClassWarsRoundEngine
     {
         if (this.timer !== undefined) clearTimeout(this.timer);
         this.timer = undefined;
+        this.timerCallback = undefined;
+        this.pausedAt = undefined;
         this.activeAttack = undefined;
     }
 }
@@ -585,6 +646,92 @@ export class Scholar1v1Room extends Room
 
     private classWarsPartyRoles = new Map<string, string[]>();
     private onlineClassWars?: OnlineClassWarsRoundEngine;
+    private battleId = 0;
+    private pausedBy = "";
+    private pauseRevision = 0;
+
+    private broadcastPause(opponentLeft = false)
+    {
+        this.broadcast("battlePauseState", {
+            battleId: this.battleId, revision: ++this.pauseRevision,
+            paused: !!this.pausedBy, pausedBy: this.pausedBy, opponentLeft
+        });
+    }
+
+    private handleBattleControl(client: Client, message: any)
+    {
+        if (!this.battleStarted || this.state.players.size !== 2 ||
+            !this.state.players.has(client.sessionId) || message?.battleId !== this.battleId)
+            return;
+        if (message.command === "pause")
+        {
+            if (!this.pausedBy)
+            {
+                this.pausedBy = client.sessionId;
+                this.onlineClassWars?.setPaused(true);
+            }
+            this.broadcastPause();
+            this.onlineClassWars?.publishPauseSnapshot();
+        }
+        else if (message.command === "resume" && this.pausedBy)
+        {
+            this.pausedBy = "";
+            this.onlineClassWars?.setPaused(false);
+            this.broadcastPause();
+            this.onlineClassWars?.publishPauseSnapshot();
+        }
+        else if (message.command === "restart" && this.pausedBy)
+        {
+            this.restartBattle();
+        }
+    }
+
+    private createClassWarsEngine(): boolean
+    {
+        const parties: Array<{sessionId: string; roles: string[]}> = [];
+        this.state.players.forEach((_player, sessionId) => {
+            const roles = this.classWarsPartyRoles.get(sessionId);
+            if (roles?.length === 3) parties.push({sessionId, roles});
+        });
+        if (parties.length !== 2) return false;
+        this.onlineClassWars = new OnlineClassWarsRoundEngine(
+            parties,
+            (type, message) => this.broadcast(type, message),
+            () => { this.state.status = "finished"; },
+            () => this.generateClassWarsRoundQuestions(),
+            this.battleId
+        );
+        return true;
+    }
+
+    private restartBattle()
+    {
+        // Same room, same players and teams, new question sequence.
+        const questions = this.generateQuestionList();
+        if (questions.length !== this.totalQuestions) return;
+        this.onlineClassWars?.dispose();
+        this.onlineClassWars = undefined;
+        this.battleQuestions = questions;
+        this.battleId++;
+        this.pausedBy = "";
+        this.state.status = "starting";
+        this.state.players.forEach(player => {
+            player.hp = 20;
+            player.questionsCompleted = 0;
+        });
+        if (this.state.battleMode === "classwars" && !this.createClassWarsEngine())
+        {
+            this.state.status = "finished";
+            this.broadcastPause(true);
+            return;
+        }
+        this.broadcast("restartBattle", {
+            battleId: this.battleId, totalQuestions: this.totalQuestions,
+            battleMode: this.state.battleMode, difficulty: this.state.difficulty,
+            operations: this.state.operations, questions: this.battleQuestions
+        });
+        this.broadcastPause();
+    }
 
 
     // =========================================================
@@ -955,6 +1102,8 @@ export class Scholar1v1Room extends Room
         // -----------------------------------------------------
         // ONLINE CLASS WARS ROUND MESSAGES
         // -----------------------------------------------------
+        this.onMessage("battleControl", (client: Client, message: any) =>
+            this.handleBattleControl(client, message));
         this.onMessage("classWarsSceneReady", (client: Client, message: any) => {
             this.onlineClassWars?.sceneReady(client.sessionId, message);
         });
@@ -974,9 +1123,9 @@ export class Scholar1v1Room extends Room
 
         this.onMessage(
             "correctAnswer",
-            (client: Client) =>
+            (client: Client, message: any) =>
             {
-                this.handleCorrectAnswer(client);
+                this.handleCorrectAnswer(client, message);
             }
         );
 
@@ -1191,30 +1340,15 @@ export class Scholar1v1Room extends Room
         this.battleStarted =
             true;
 
-        if (this.state.battleMode === "classwars")
+        this.battleId++;
+        this.pausedBy = "";
+        if (this.state.battleMode === "classwars" && !this.createClassWarsEngine())
         {
-            const parties: Array<{sessionId: string; roles: string[]}> = [];
-            this.state.players.forEach((_player, sessionId) => {
-                const roles = this.classWarsPartyRoles.get(sessionId);
-                if (roles?.length === 3) parties.push({sessionId, roles});
-            });
-
-            if (parties.length !== 2)
-            {
-                this.battleStarted = false;
-                this.state.status = "ready";
-                console.error("Cannot start Class Wars without both submitted parties.");
-                return;
-            }
-
-            this.onlineClassWars = new OnlineClassWarsRoundEngine(
-                parties,
-                (type, message) => this.broadcast(type, message),
-                () => { this.state.status = "finished"; },
-                () => this.generateClassWarsRoundQuestions()
-            );
+            this.battleStarted = false;
+            this.state.status = "ready";
+            console.error("Cannot start Class Wars without both submitted parties.");
+            return;
         }
-
 
         // -----------------------------------------------------
         // LOG QUESTION LIST ON SERVER
@@ -1257,6 +1391,7 @@ export class Scholar1v1Room extends Room
         this.broadcast(
             "startBattle",
             {
+                battleId: this.battleId,
                 totalQuestions:
                     this.totalQuestions,
 
@@ -1280,16 +1415,25 @@ export class Scholar1v1Room extends Room
     // HANDLE CORRECT ANSWER
     // =========================================================
 
-    private handleCorrectAnswer(client: Client)
+    private handleCorrectAnswer(client: Client, message: any)
     {
-        // Class Wars does not use Lone Warrior's one-correct-answer HP damage.
-        if (!this.battleStarted || this.state.status === "finished" ||
-            this.state.battleMode === "classwars")
-            return;
-
+        if (!this.battleStarted || this.state.battleMode === "classwars" ||
+            message?.battleId !== this.battleId) return;
         const attacker = this.state.players.get(client.sessionId);
-        if (!attacker || attacker.questionsCompleted >= this.totalQuestions)
+        if (!attacker) return;
+        const accepted = !this.pausedBy && this.state.status !== "finished" &&
+            this.state.players.size === 2 &&
+            attacker.questionsCompleted < this.totalQuestions &&
+            message.sequence === attacker.questionsCompleted + 1 &&
+            message.answer === this.battleQuestions[attacker.questionsCompleted]?.answer;
+        if (!accepted)
+        {
+            this.broadcast("battleAnswerResult", {
+                battleId: this.battleId, sessionId: client.sessionId, round: 0,
+                sequence: message.sequence ?? 0, accepted: false, completed: attacker.questionsCompleted
+            });
             return;
+        }
 
         let opponent: Scholar1v1PlayerState | undefined;
         this.state.players.forEach((player, sessionId) =>
@@ -1303,6 +1447,10 @@ export class Scholar1v1Room extends Room
 
         attacker.questionsCompleted++;
         opponent.hp = Math.max(0, opponent.hp - 1);
+        this.broadcast("battleAnswerResult", {
+            battleId: this.battleId, sessionId: client.sessionId, round: 0,
+            sequence: message.sequence, accepted: true, completed: attacker.questionsCompleted
+        });
 
         console.log(
             `${attacker.name} answered correctly. ` +
@@ -2608,6 +2756,12 @@ export class Scholar1v1Room extends Room
 
 
         this.onlineClassWars?.playerLeft(client.sessionId);
+        if (this.battleStarted)
+        {
+            this.pausedBy = "";
+            this.state.status = "finished";
+            this.broadcastPause(true);
+        }
         this.classWarsPartyRoles.delete(client.sessionId);
 
         this.classWarsPartySessions.delete(
