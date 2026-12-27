@@ -129,7 +129,7 @@ class OnlineClassWarsRoundEngine
     constructor(
         parties: Array<{sessionId: string; roles: string[]}>,
         private readonly emit: (type: string, message: object) => void,
-        private readonly onFinished: () => void,
+        private readonly onFinished: (canRematch: boolean) => void,
         private readonly makeRoundQuestions: () => BattleQuestion[],
         private readonly battleId: number
     )
@@ -602,7 +602,7 @@ class OnlineClassWarsRoundEngine
         this.winnerSessionId = winner;
         this.statusText = message;
         this.setPhase("finished", 0);
-        this.onFinished();
+        this.onFinished(true);
     }
 
     private fail(message: string)
@@ -611,7 +611,7 @@ class OnlineClassWarsRoundEngine
         this.activeTurnSessionId = "";
         this.statusText = message;
         this.setPhase("error", 0);
-        this.onFinished();
+        this.onFinished(false);
     }
 
     playerLeft(id: string)
@@ -671,6 +671,48 @@ export class Scholar1v1Room extends Room
     private pausedBy = "";
     private pauseRevision = 0;
 
+    // Rematch votes are room-local, generation-scoped, and never part of the
+    // Colyseus schema. One vote per connected session; no unilateral rematch.
+    private readonly rematchReady = new Set<string>();
+    private rematchAllowed = false;
+    private opponentDeparted = false;
+    private rematchRevision = 0;
+
+    private broadcastRematchState()
+    {
+        this.broadcast("battleRematchState", {
+            battleId: this.battleId,
+            revision: ++this.rematchRevision,
+            finished: this.state.status === "finished",
+            canRematch: this.rematchAllowed && !this.opponentDeparted &&
+                this.state.players.size === 2,
+            opponentLeft: this.opponentDeparted,
+            readySessionIds: Array.from(this.rematchReady)
+        });
+    }
+
+    private resetRematchState()
+    {
+        this.rematchReady.clear();
+        this.rematchAllowed = false;
+        this.opponentDeparted = false;
+    }
+
+    private markBattleFinished(canRematch: boolean)
+    {
+        this.state.status = "finished";
+        this.rematchReady.clear();
+        this.rematchAllowed = canRematch && !this.opponentDeparted &&
+            this.state.players.size === 2;
+        this.broadcastRematchState();
+        // A completed match cannot remain paused.
+        if (this.pausedBy)
+        {
+            this.pausedBy = "";
+            this.broadcastPause(this.opponentDeparted);
+        }
+    }
+
     private broadcastPause(opponentLeft = false)
     {
         this.broadcast("battlePauseState", {
@@ -684,6 +726,27 @@ export class Scholar1v1Room extends Room
         if (!this.battleStarted || this.state.players.size !== 2 ||
             !this.state.players.has(client.sessionId) || message?.battleId !== this.battleId)
             return;
+        if (message.command === "playAgain")
+        {
+            if (this.state.status !== "finished" || !this.rematchAllowed ||
+                this.opponentDeparted) return;
+
+            this.rematchReady.add(client.sessionId);
+            this.broadcastRematchState();
+            if (Array.from(this.state.players.keys()).every(id => this.rematchReady.has(id)))
+            {
+                if (!this.restartBattle())
+                {
+                    // Keep this completed match available for a new attempt.
+                    this.rematchReady.clear();
+                    this.broadcastRematchState();
+                }
+            }
+            return;
+        }
+
+        // Pause/restart are active-match actions, never rematch shortcuts.
+        if (this.state.status === "finished" || this.opponentDeparted) return;
         if (message.command === "pause")
         {
             if (!this.pausedBy)
@@ -718,23 +781,29 @@ export class Scholar1v1Room extends Room
         this.onlineClassWars = new OnlineClassWarsRoundEngine(
             parties,
             (type, message) => this.broadcast(type, message),
-            () => { this.state.status = "finished"; },
+            canRematch => this.markBattleFinished(canRematch),
             () => this.generateClassWarsRoundQuestions(),
             this.battleId
         );
         return true;
     }
 
-    private restartBattle()
+    private restartBattle(): boolean
     {
-        // Same room, same players and teams, new question sequence.
+        // Validate before changing the generation, so a failed restart cannot
+        // leave the two clients with different battle IDs.
+        if (this.state.players.size !== 2 || this.opponentDeparted) return false;
+        if (this.state.battleMode === "classwars" &&
+            !Array.from(this.state.players.keys()).every(
+                id => this.classWarsPartyRoles.get(id)?.length === 3)) return false;
         const questions = this.generateQuestionList();
-        if (questions.length !== this.totalQuestions) return;
+        if (questions.length !== this.totalQuestions) return false;
         this.onlineClassWars?.dispose();
         this.onlineClassWars = undefined;
         this.battleQuestions = questions;
         this.battleId++;
         this.pausedBy = "";
+        this.resetRematchState();
         this.state.status = "starting";
         this.state.players.forEach(player => {
             player.hp = 20;
@@ -742,9 +811,9 @@ export class Scholar1v1Room extends Room
         });
         if (this.state.battleMode === "classwars" && !this.createClassWarsEngine())
         {
-            this.state.status = "finished";
-            this.broadcastPause(true);
-            return;
+            // Parties were validated synchronously above.
+            this.markBattleFinished(false);
+            return false;
         }
         this.broadcast("restartBattle", {
             battleId: this.battleId, totalQuestions: this.totalQuestions,
@@ -752,6 +821,8 @@ export class Scholar1v1Room extends Room
             operations: this.state.operations, questions: this.battleQuestions
         });
         this.broadcastPause();
+        this.broadcastRematchState();
+        return true;
     }
 
 
@@ -1251,6 +1322,9 @@ export class Scholar1v1Room extends Room
         // WAITING FOR READY
         // -----------------------------------------------------
 
+        // A replacement connection must not reopen a completed match.
+        if (this.battleStarted) return;
+
         if (
             this.state.players.size >= 2
         )
@@ -1363,6 +1437,7 @@ export class Scholar1v1Room extends Room
 
         this.battleId++;
         this.pausedBy = "";
+        this.resetRematchState();
         if (this.state.battleMode === "classwars" && !this.createClassWarsEngine())
         {
             this.battleStarted = false;
@@ -1438,8 +1513,8 @@ export class Scholar1v1Room extends Room
 
     private handleCorrectAnswer(client: Client, message: any)
     {
-        if (!this.battleStarted || this.state.battleMode === "classwars" ||
-            message?.battleId !== this.battleId) return;
+        if (!this.battleStarted || this.opponentDeparted ||
+            this.state.battleMode === "classwars" || message?.battleId !== this.battleId) return;
         const attacker = this.state.players.get(client.sessionId);
         if (!attacker) return;
         const accepted = !this.pausedBy && this.state.status !== "finished" &&
@@ -1481,7 +1556,7 @@ export class Scholar1v1Room extends Room
 
         if (opponent.hp <= 0 || attacker.questionsCompleted >= this.totalQuestions)
         {
-            this.state.status = "finished";
+            this.markBattleFinished(true);
             console.log(`${attacker.name} wins Scholar Showdown.`);
             this.broadcast("battleFinished", {
                 winnerSessionId: client.sessionId,
@@ -2776,11 +2851,14 @@ export class Scholar1v1Room extends Room
         }
 
 
-        this.onlineClassWars?.playerLeft(client.sessionId);
-        if (this.battleStarted)
+        if (this.battleStarted && player)
         {
+            this.opponentDeparted = true;
+            this.rematchAllowed = false;
+            this.rematchReady.clear();
+            this.onlineClassWars?.playerLeft(client.sessionId);
             this.pausedBy = "";
-            this.state.status = "finished";
+            this.markBattleFinished(false);
             this.broadcastPause(true);
         }
         this.classWarsPartyRoles.delete(client.sessionId);
