@@ -104,7 +104,10 @@ class OnlineClassWarsRoundEngine
     private round = 0;
     private deadline = 0;
     private timer?: ReturnType<typeof setTimeout>;
-    private queue: CwOrder[] = [];
+    private turnOrder: string[] = [];
+    private turnIndex = 0;
+    private activeTurnSessionId = "";
+    private lastRoundFirstId = "";
     private attackId = 0;
     private activeAttack?: CwAttack;
     private winnerSessionId = "";
@@ -113,7 +116,10 @@ class OnlineClassWarsRoundEngine
     private readonly countdownMs = 3750;
     private readonly chargeMs = 30000;
     private roundQuestions: BattleQuestion[] = [];
-    private readonly attackBlockMs = 1000;
+    private readonly defaultBlockMs = 1000;
+    // Allow network delivery time without shortening the visible Unity block window.
+    private readonly blockNetworkGraceMs = 500;
+    private readonly blockWindows = new Map<string, number>();
     private readonly betweenActionsMs = 750;
 
     constructor(
@@ -203,6 +209,8 @@ class OnlineClassWarsRoundEngine
                 if (!rules.has(role)) { this.fail("A selected role is missing from the battle definitions."); return; }
 
         this.submittedRules.set(id, rules);
+        const requestedBlockMs = this.number(message?.blockWindowMs, 10000);
+        this.blockWindows.set(id, Math.max(1000, requestedBlockMs ?? this.defaultBlockMs));
         if (this.submittedRules.size !== 2) return;
         const first = this.submittedRules.get(this.players[0].sessionId)!;
         const second = this.submittedRules.get(this.players[1].sessionId)!;
@@ -227,6 +235,8 @@ class OnlineClassWarsRoundEngine
                 acted: [...p.acted], buffs: [...p.buffs], debuffs: [...p.debuffs]
             })),
             questions: includeQuestions ? this.roundQuestions : [],
+            activeTurnSessionId: this.activeTurnSessionId,
+            activeAttackId: this.activeAttack?.id ?? 0,
             maxHP: this.maxHP, winnerSessionId: this.winnerSessionId, statusText: this.statusText,
             ackSessionId, ackRequestId, ackAccepted
         });
@@ -238,11 +248,12 @@ class OnlineClassWarsRoundEngine
         this.timer = setTimeout(() => { this.timer = undefined; callback(); }, ms);
     }
 
-    private setPhase(phase: CwPhase, duration: number)
+    private setPhase(phase: CwPhase, duration: number,
+        ackSessionId = "", ackRequestId = 0, ackAccepted = false)
     {
         this.phase = phase;
         this.deadline = Date.now() + duration;
-        this.snapshot("", 0, false, phase === "charge");
+        this.snapshot(ackSessionId, ackRequestId, ackAccepted, phase === "charge");
     }
 
     private beginRound()
@@ -254,7 +265,9 @@ class OnlineClassWarsRoundEngine
             this.fail("Could not generate shared Class Wars questions.");
             return;
         }
-        this.queue = [];
+        this.turnOrder = [];
+        this.turnIndex = 0;
+        this.activeTurnSessionId = "";
         this.activeAttack = undefined;
         for (const p of this.players)
         {
@@ -290,8 +303,16 @@ class OnlineClassWarsRoundEngine
     private beginChoose()
     {
         for (const p of this.players) p.power += this.leadership(p, "chargebonus");
-        this.setPhase("choose", 0);
-        this.maybeResolve();
+        // Compare charge after the existing leadership bonus. On a tie,
+        // rotate the starting side instead of always prioritizing the host.
+        const [a, b] = this.players;
+        const first = a.power > b.power ? a : b.power > a.power ? b
+            : this.lastRoundFirstId === a.sessionId ? b : a;
+        const second = first === a ? b : a;
+        this.lastRoundFirstId = first.sessionId;
+        this.turnOrder = [first.sessionId, second.sessionId];
+        this.turnIndex = 0;
+        this.advanceTeamTurn();
     }
 
     private hasAvailableAction(p: CwPlayer): boolean
@@ -318,7 +339,7 @@ class OnlineClassWarsRoundEngine
                 }
                 else if (rule.effect === "buff")
                 {
-                    if (p.hp.some((hp, i) => hp > 0 && i !== slot)) return true;
+                    if (p.hp.some((hp, i) => hp > 0 && i !== slot && !p.acted[i])) return true;
                 }
             }
         }
@@ -326,14 +347,27 @@ class OnlineClassWarsRoundEngine
         return false;
     }
 
-    // No action-selection timer. Resolve once neither side can submit another legal action.
-    private maybeResolve()
+    // A team keeps control while any living unspent classmate has a legal
+    // action. Each action resolves before the next choice, including blocks.
+    // The other team then gets its full turn, with updated HP and power.
+    private advanceTeamTurn()
     {
-        if (this.phase !== "choose" || this.players.some(p => this.hasAvailableAction(p)))
-            return;
+        if (this.checkWinner()) return;
+        while (this.turnIndex < this.turnOrder.length)
+        {
+            const p = this.player(this.turnOrder[this.turnIndex]);
+            if (p && this.hasAvailableAction(p))
+            {
+                this.activeTurnSessionId = p.sessionId;
+                this.setPhase("choose", 0);
+                return;
+            }
+            this.turnIndex++;
+        }
 
+        this.activeTurnSessionId = "";
         this.setPhase("resolve", 0);
-        this.resolveNext();
+        this.schedule(this.betweenActionsMs, () => this.beginRound());
     }
 
     private ruleFor(p: CwPlayer, slot: number, useSuper: boolean): CwActionRule
@@ -354,7 +388,7 @@ class OnlineClassWarsRoundEngine
         const requestId = this.number(message?.requestId, 2147483647) ?? 0;
         const reject = () => this.snapshot(id, requestId, false);
         if (!p || !opponent) return;
-        if (this.phase !== "choose" ||
+        if (this.phase !== "choose" || this.activeTurnSessionId !== id ||
             message?.round !== this.round || !this.isSlot(message?.actorSlot) ||
             typeof message?.useSuper !== "boolean") { reject(); return; }
 
@@ -374,37 +408,32 @@ class OnlineClassWarsRoundEngine
             if (!this.isSlot(targetSlot) || rule.effect === "special") { reject(); return; }
             const target = (rule.effect === "heal" || rule.effect === "buff") ? p : opponent;
             if (target.hp[targetSlot] <= 0 ||
-                (rule.effect === "buff" && actorSlot === targetSlot) ||
+                (rule.effect === "buff" && (actorSlot === targetSlot || p.acted[targetSlot])) ||
                 (rule.effect === "heal" && target.hp[targetSlot] >= this.maxHP))
             { reject(); return; }
         }
 
-        // Reserve charge and the acting slot immediately; execute in received order.
+        // Spend only the chosen action, not all future actions. The defender
+        // can use its remaining power for the upcoming block window.
         p.power -= rule.cost;
         p.acted[actorSlot] = true;
-        this.queue.push({sessionId: id, actorSlot, targetSlot, useSuper: message.useSuper});
-        this.snapshot(id, requestId, true);
-        this.maybeResolve();
+        const order = {sessionId: id, actorSlot, targetSlot, useSuper: message.useSuper};
+        this.setPhase("resolve", 0, id, requestId, true);
+        this.resolveOrder(order);
     }
 
-    private resolveNext()
+    private resolveOrder(order: CwOrder)
     {
         if (this.phase !== "resolve") return;
         if (this.checkWinner()) return;
-        const order = this.queue.shift();
-        if (!order)
-        {
-            this.schedule(this.betweenActionsMs, () => this.beginRound());
-            return;
-        }
         const p = this.player(order.sessionId)!;
         const enemy = this.opponent(order.sessionId)!;
         const slot = order.actorSlot;
-        if (p.hp[slot] <= 0) { this.resolveNext(); return; }
+        if (p.hp[slot] <= 0) { this.advanceTeamTurn(); return; }
         const rule = this.ruleFor(p, slot, order.useSuper);
         const aoe = this.inferno(rule);
         const target = !aoe && (rule.effect === "heal" || rule.effect === "buff") ? p : enemy;
-        if (!aoe && target.hp[order.targetSlot] <= 0) { this.resolveNext(); return; }
+        if (!aoe && target.hp[order.targetSlot] <= 0) { this.advanceTeamTurn(); return; }
 
         let amount = rule.amount + p.buffs[slot];
         if (order.useSuper) amount += this.leadership(p, "abilitybonus");
@@ -415,11 +444,16 @@ class OnlineClassWarsRoundEngine
         amount = Math.max(0, amount);
 
         const attackId = ++this.attackId;
-        const canBlock = !aoe && rule.effect === "damage" && amount > 0;
-        const blockMs = canBlock ? this.attackBlockMs : 0;
+        const defenderRole = !aoe && rule.effect === "damage"
+            ? this.rules.get(target.roles[order.targetSlot]) : undefined;
+        const canBlock = !!defenderRole && amount > 0 &&
+            defenderRole.blockCost > 0 && target.power >= defenderRole.blockCost;
+        const blockMs = canBlock
+            ? this.blockWindows.get(target.sessionId) ?? this.defaultBlockMs : 0;
+        const blockServerMs = canBlock ? blockMs + this.blockNetworkGraceMs : 0;
         if (canBlock)
             this.activeAttack = {id: attackId, defender: target,
-                targetSlot: order.targetSlot, expires: Date.now() + blockMs,
+                targetSlot: order.targetSlot, expires: Date.now() + blockServerMs,
                 blocked: 0, usedBlock: false};
 
         this.emit("classWarsRoundAction", {
@@ -447,10 +481,15 @@ class OnlineClassWarsRoundEngine
             }
             this.activeAttack = undefined;
             this.snapshot();
-            if (!this.checkWinner()) this.schedule(this.betweenActionsMs, () => this.resolveNext());
+            if (!this.checkWinner()) this.schedule(this.betweenActionsMs, () => this.advanceTeamTurn());
         };
-        if (canBlock) this.schedule(blockMs, apply);
-        else apply();
+        if (canBlock) this.schedule(blockServerMs, apply);
+        else
+        {
+            // Give both clients a short opportunity to show the action/target
+            // before healing, buffing or unblocked damage updates the HP.
+            this.schedule(this.betweenActionsMs, apply);
+        }
     }
 
     block(id: string, message: any)
@@ -479,6 +518,7 @@ class OnlineClassWarsRoundEngine
     private finish(winner: string, message: string)
     {
         this.dispose();
+        this.activeTurnSessionId = "";
         this.winnerSessionId = winner;
         this.statusText = message;
         this.setPhase("finished", 0);
@@ -488,6 +528,7 @@ class OnlineClassWarsRoundEngine
     private fail(message: string)
     {
         this.dispose();
+        this.activeTurnSessionId = "";
         this.statusText = message;
         this.setPhase("error", 0);
         this.onFinished();
@@ -854,53 +895,31 @@ export class Scholar1v1Room extends Room
                 }
 
 
-                const members =
-                    incomingMembers.map(
-                        (
-                            member,
-                            index
-                        ) =>
-                        {
-                            return {
-                                roleName:
-                                    (
-                                        member?.roleName ??
-                                        "Warrior"
-                                    ).trim(),
+                const members = incomingMembers.map((member, index) => {
+                    if (!member) return null;
+                    const isPlayer = member.isPlayer === true;
+                    // The custom player option is still a Warrior in Class Wars,
+                    // even when its UI option has a different/blank role label.
+                    const roleName = isPlayer ? "Warrior"
+                        : typeof member.roleName === "string" ? member.roleName.trim() : "";
+                    const rawNumber = Number.isInteger(member.number) ? member.number!
+                        : isPlayer ? player.number : -1;
+                    if (!roleName || rawNumber < 0 || rawNumber > 9) return null;
+                    return {
+                        roleName,
+                        number: rawNumber,
+                        employmentCost: Number.isFinite(member.employmentCost)
+                            ? Math.max(0, Math.floor(member.employmentCost!)) : 0,
+                        isPlayer,
+                        isLeader: index === 0
+                    };
+                }).filter((member): member is NonNullable<typeof member> => member !== null);
 
-                                number:
-                                    Math.max(
-                                        0,
-                                        Math.min(
-                                            9,
-                                            Math.floor(
-                                                member?.number ??
-                                                0
-                                            )
-                                        )
-                                    ),
-
-                                employmentCost:
-                                    Math.max(
-                                        0,
-                                        Math.floor(
-                                            member?.employmentCost ??
-                                            0
-                                        )
-                                    ),
-
-                                isPlayer:
-                                    member?.isPlayer ??
-                                    false,
-
-                                // Slot 1 is always the leader.
-                                // Do not trust a client-supplied leader flag.
-                                isLeader:
-                                    index === 0
-                            };
-                        }
-                    );
-
+                if (members.length !== 3 || members.filter(member => member.isPlayer).length > 1)
+                {
+                    console.warn(`${player.name} sent invalid Class Wars member data.`);
+                    return;
+                }
 
                 this.classWarsPartySessions.add(
                     client.sessionId
